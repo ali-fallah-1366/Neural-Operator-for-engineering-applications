@@ -1,0 +1,239 @@
+# ==========================================================
+# Stable DeepONet for 1D Viscous Burgers Equation
+# ==========================================================
+
+# !pip install deepxde -q
+
+import deepxde as dde
+import numpy as np
+import matplotlib.pyplot as plt
+
+dde.config.set_random_seed(1234)
+
+DTYPE = np.float32
+
+def to32(x):
+    return np.asarray(x, dtype=DTYPE)
+
+# ----------------------------------------------------------
+# Parameters (stabilized)
+# ----------------------------------------------------------
+nu = DTYPE(0.05)
+T_final = DTYPE(0.5)
+
+nx = 128
+nt = 101
+x_grid = to32(np.linspace(0.0, 1.0, nx, endpoint=False))
+t_grid = to32(np.linspace(0.0, T_final, nt))
+
+dx = DTYPE(1.0 / nx)
+dt = DTYPE(T_final / (nt - 1))
+
+# ----------------------------------------------------------
+# Initial condition family (smaller amplitude)
+# ----------------------------------------------------------
+def initial_condition_family(x, coeffs):
+    a1, a2, a3 = coeffs
+    val = (
+        a1 * np.sin(2 * np.pi * x)
+        + a2 * np.sin(4 * np.pi * x)
+        + a3 * np.sin(6 * np.pi * x)
+    )
+    return to32(val)
+
+# ----------------------------------------------------------
+# Periodic FD matrices
+# ----------------------------------------------------------
+def build_periodic_matrices(nx, dx, dt, nu):
+    D1 = np.zeros((nx, nx), dtype=DTYPE)
+    D2 = np.zeros((nx, nx), dtype=DTYPE)
+
+    for i in range(nx):
+        ip = (i + 1) % nx
+        im = (i - 1) % nx
+
+        D1[i, ip] =  1.0 / (2.0 * dx)
+        D1[i, im] = -1.0 / (2.0 * dx)
+
+        D2[i, i]  = -2.0 / (dx**2)
+        D2[i, ip] =  1.0 / (dx**2)
+        D2[i, im] =  1.0 / (dx**2)
+
+    A = np.eye(nx, dtype=DTYPE) - dt * nu * D2
+    return D1, A
+
+D1, A = build_periodic_matrices(nx, dx, dt, nu)
+
+# ----------------------------------------------------------
+# Stable semi-implicit Burgers solver
+# ----------------------------------------------------------
+def solve_burgers_reference(u0, D1, A, nt, dt):
+    u = to32(u0.copy())
+    U = np.zeros((nt, len(u0)), dtype=DTYPE)
+    U[0] = u
+
+    for n in range(1, nt):
+        ux = D1 @ u
+
+        # clipped nonlinear term for extra stability
+        conv = u * ux
+        conv = np.clip(conv, -50.0, 50.0).astype(DTYPE)
+
+        rhs = u - dt * conv
+        u = np.linalg.solve(A, rhs).astype(DTYPE)
+
+        # safety check
+        if not np.isfinite(u).all():
+            raise ValueError("Reference solver produced NaN/Inf values.")
+
+        U[n] = u
+
+    return U
+
+# ----------------------------------------------------------
+# Trunk grid
+# ----------------------------------------------------------
+X, T = np.meshgrid(x_grid, t_grid)
+XT = to32(np.vstack((X.ravel(), T.ravel())).T)
+
+# ----------------------------------------------------------
+# Dataset size
+# ----------------------------------------------------------
+m = nx
+n_train = 200
+n_test = 20
+
+rng = np.random.default_rng(1234)
+coeff_train = to32(rng.uniform(-0.5, 0.5, size=(n_train, 3)))
+coeff_test  = to32(rng.uniform(-0.5, 0.5, size=(n_test, 3)))
+
+U0_train = np.zeros((n_train, m), dtype=DTYPE)
+U0_test  = np.zeros((n_test, m), dtype=DTYPE)
+Y_train  = np.zeros((n_train, nt * nx), dtype=DTYPE)
+Y_test   = np.zeros((n_test, nt * nx), dtype=DTYPE)
+
+print("Generating training data...")
+for i in range(n_train):
+    u0 = initial_condition_family(x_grid, coeff_train[i])
+    U = solve_burgers_reference(u0, D1, A, nt, dt)
+    U0_train[i] = u0
+    Y_train[i] = U.reshape(-1)
+
+print("Generating test data...")
+for i in range(n_test):
+    u0 = initial_condition_family(x_grid, coeff_test[i])
+    U = solve_burgers_reference(u0, D1, A, nt, dt)
+    U0_test[i] = u0
+    Y_test[i] = U.reshape(-1)
+
+# ----------------------------------------------------------
+# Sanity checks
+# ----------------------------------------------------------
+print("U0_train finite:", np.isfinite(U0_train).all())
+print("Y_train finite :", np.isfinite(Y_train).all())
+print("U0_test finite :", np.isfinite(U0_test).all())
+print("Y_test finite  :", np.isfinite(Y_test).all())
+
+print("U0_train min/max:", U0_train.min(), U0_train.max())
+print("Y_train min/max :", Y_train.min(), Y_train.max())
+
+# ----------------------------------------------------------
+# Normalize outputs (important)
+# ----------------------------------------------------------
+u0_mean = U0_train.mean()
+u0_std = U0_train.std() + 1e-8
+
+y_mean = Y_train.mean()
+y_std = Y_train.std() + 1e-8
+
+U0_train_n = (U0_train - u0_mean) / u0_std
+U0_test_n  = (U0_test  - u0_mean) / u0_std
+
+Y_train_n = (Y_train - y_mean) / y_std
+Y_test_n  = (Y_test  - y_mean) / y_std
+
+# ----------------------------------------------------------
+# DeepONet dataset
+# ----------------------------------------------------------
+data = dde.data.TripleCartesianProd(
+    X_train=(U0_train_n, XT),
+    y_train=Y_train_n,
+    X_test=(U0_test_n, XT),
+    y_test=Y_test_n,
+)
+
+# ----------------------------------------------------------
+# Model
+# ----------------------------------------------------------
+branch_layers = [m, 128, 128, 128]
+trunk_layers = [2, 128, 128, 128]
+
+net = dde.nn.DeepONetCartesianProd(
+    branch_layers,
+    trunk_layers,
+    activation="tanh",
+    kernel_initializer="Glorot normal",
+)
+
+model = dde.Model(data, net)
+
+# ----------------------------------------------------------
+# Training
+# ----------------------------------------------------------
+model.compile("adam", lr=5e-4)
+losshistory, train_state = model.train(iterations=20000)
+
+# ----------------------------------------------------------
+# Prediction
+# ----------------------------------------------------------
+Y_pred_test_n = model.predict((U0_test_n, XT)).astype(np.float32)
+Y_pred_test = Y_pred_test_n * y_std + y_mean
+
+# ----------------------------------------------------------
+# Accuracy
+# ----------------------------------------------------------
+rel_l2_errors = []
+for i in range(n_test):
+    num = np.linalg.norm(Y_pred_test[i] - Y_test[i])
+    den = np.linalg.norm(Y_test[i]) + 1e-12
+    rel_l2_errors.append(num / den)
+
+rel_l2_errors = np.array(rel_l2_errors)
+
+print("\nRelative L2 errors:")
+for i, err in enumerate(rel_l2_errors):
+    print(f"Test case {i+1:2d}: {err:.6e}")
+
+print("\nAverage Relative L2 error =", np.mean(rel_l2_errors))
+print("Maximum Relative L2 error =", np.max(rel_l2_errors))
+
+# ----------------------------------------------------------
+# Plot one case
+# ----------------------------------------------------------
+case_id = 0
+U_exact = Y_test[case_id].reshape(nt, nx)
+U_pred  = Y_pred_test[case_id].reshape(nt, nx)
+U_err   = np.abs(U_exact - U_pred)
+
+plt.figure(figsize=(16, 4))
+
+plt.subplot(1, 3, 1)
+plt.contourf(X, T, U_exact, 100, cmap="jet")
+plt.colorbar()
+plt.title("Reference")
+
+plt.subplot(1, 3, 2)
+plt.contourf(X, T, U_pred, 100, cmap="jet")
+plt.colorbar()
+plt.title("DeepONet")
+
+plt.subplot(1, 3, 3)
+plt.contourf(X, T, U_err, 100, cmap="jet")
+plt.colorbar()
+plt.title("Absolute Error")
+
+plt.tight_layout()
+plt.show()
+
+dde.utils.plot_loss_history(losshistory)
+plt.show()
