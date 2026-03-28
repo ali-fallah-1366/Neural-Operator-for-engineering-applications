@@ -1,0 +1,237 @@
+# ==========================================================
+# DeepONet for 1D Heat Equation (DeepXDE)
+# Branch input  : initial condition u0 sampled at sensors
+# Trunk input   : (x, t)
+# Output        : u(x,t)
+# Includes testing on several unseen initial conditions
+# ==========================================================
+
+!pip install deepxde -q
+
+import deepxde as dde
+import numpy as np
+import matplotlib.pyplot as plt
+
+dde.config.set_random_seed(1234)
+
+# ==========================================================
+# Physical parameters
+# ==========================================================
+alpha = 0.2
+T_final = 1.0
+
+# ==========================================================
+# Parametric family of initial conditions
+# u0(x) = a1 sin(pi x) + a2 sin(2pi x) + a3 sin(3pi x)
+# ==========================================================
+def initial_condition_family(x, coeffs):
+    """
+    x      : array of shape (N,1)
+    coeffs : array-like of length 3
+    """
+    a1, a2, a3 = coeffs
+    return (
+        a1 * np.sin(np.pi * x)
+        + a2 * np.sin(2 * np.pi * x)
+        + a3 * np.sin(3 * np.pi * x)
+    )
+
+# ==========================================================
+# Analytical solution
+# u(x,t)=sum_k a_k exp(-alpha (k pi)^2 t) sin(k pi x)
+# ==========================================================
+def heat_solution(x, t, coeffs):
+    a1, a2, a3 = coeffs
+    return (
+        a1 * np.exp(-alpha * (np.pi**2) * t) * np.sin(np.pi * x)
+        + a2 * np.exp(-alpha * (2*np.pi)**2 * t) * np.sin(2 * np.pi * x)
+        + a3 * np.exp(-alpha * (3*np.pi)**2 * t) * np.sin(3 * np.pi * x)
+    )
+
+# ==========================================================
+# Generate training and test datasets
+# ==========================================================
+# Branch sensors (where u0 is sampled)
+m = 100
+x_sensor = np.linspace(0, 1, m)[:, None]
+
+# Trunk points (space-time points)
+nx = 50
+nt = 50
+x_grid = np.linspace(0, 1, nx)
+t_grid = np.linspace(0, T_final, nt)
+X, T = np.meshgrid(x_grid, t_grid)
+XT = np.vstack((X.ravel(), T.ravel())).T   # shape: (nx*nt, 2)
+
+# Number of training and test functions
+n_train = 300
+n_test = 20
+
+# Random coefficients for training and testing
+# Keep amplitudes moderate for stable training
+rng = np.random.default_rng(1234)
+coeff_train = rng.uniform(low=-1.0, high=1.0, size=(n_train, 3))
+coeff_test = rng.uniform(low=-1.0, high=1.0, size=(n_test, 3))
+
+# Branch training inputs: sampled initial conditions
+U0_train = np.zeros((n_train, m))
+for i in range(n_train):
+    U0_train[i, :] = initial_condition_family(x_sensor, coeff_train[i]).flatten()
+
+# Branch test inputs
+U0_test = np.zeros((n_test, m))
+for i in range(n_test):
+    U0_test[i, :] = initial_condition_family(x_sensor, coeff_test[i]).flatten()
+
+# Output training data: solution evaluated at all trunk points
+Y_train = np.zeros((n_train, XT.shape[0]))
+for i in range(n_train):
+    Y_train[i, :] = heat_solution(XT[:, 0:1], XT[:, 1:2], coeff_train[i]).flatten()
+
+# Output test data
+Y_test = np.zeros((n_test, XT.shape[0]))
+for i in range(n_test):
+    Y_test[i, :] = heat_solution(XT[:, 0:1], XT[:, 1:2], coeff_test[i]).flatten()
+
+print("U0_train shape:", U0_train.shape)
+print("XT shape      :", XT.shape)
+print("Y_train shape :", Y_train.shape)
+
+# ==========================================================
+# DeepONet dataset
+# Cartesian product form:
+#   branch input: U0_train  -> shape (n_train, m)
+#   trunk input : XT        -> shape (n_points, 2)
+#   output      : Y_train   -> shape (n_train, n_points)
+# ==========================================================
+data = dde.data.TripleCartesianProd(
+    X_train=(U0_train, XT),
+    y_train=Y_train,
+    X_test=(U0_test, XT),
+    y_test=Y_test,
+)
+
+# ==========================================================
+# DeepONet model
+# branch net input size = m
+# trunk net input size  = 2  (x,t)
+# ==========================================================
+branch_layers = [m, 128, 128, 128]
+trunk_layers = [2, 128, 128, 128]
+
+net = dde.nn.DeepONetCartesianProd(
+    branch_layers,
+    trunk_layers,
+    activation="tanh",
+    kernel_initializer="Glorot normal",
+)
+
+model = dde.Model(data, net)
+
+# ==========================================================
+# Train
+# ==========================================================
+model.compile("adam", lr=1e-3, metrics=["mean l2 relative error"])
+losshistory, train_state = model.train(iterations=15000)
+
+# Optional refinement
+model.compile("L-BFGS", metrics=["mean l2 relative error"])
+losshistory, train_state = model.train()
+
+# ==========================================================
+# Evaluate on test set
+# ==========================================================
+Y_pred_test = model.predict((U0_test, XT))   # shape (n_test, n_points)
+
+# Relative L2 error for each test initial condition
+rel_l2_errors = []
+for i in range(n_test):
+    err = np.linalg.norm(Y_pred_test[i] - Y_test[i]) / np.linalg.norm(Y_test[i])
+    rel_l2_errors.append(err)
+
+rel_l2_errors = np.array(rel_l2_errors)
+
+print("\nTest errors for unseen initial conditions")
+for i, err in enumerate(rel_l2_errors):
+    print(f"Test case {i+1:2d}: Relative L2 error = {err:.6e}")
+
+print("\nAverage Relative L2 error =", np.mean(rel_l2_errors))
+print("Maximum Relative L2 error =", np.max(rel_l2_errors))
+
+# ==========================================================
+# Plot several unseen test cases
+# Compare exact vs DeepONet at final time
+# ==========================================================
+n_plot = 5
+plt.figure(figsize=(12, 8))
+
+for i in range(n_plot):
+    U_exact = Y_test[i].reshape(nt, nx)
+    U_pred = Y_pred_test[i].reshape(nt, nx)
+
+    plt.subplot(n_plot, 1, i + 1)
+    plt.plot(x_grid, U_exact[-1, :], label="Exact", linewidth=2)
+    plt.plot(x_grid, U_pred[-1, :], "--", label="DeepONet", linewidth=2)
+    plt.ylabel(f"Case {i+1}")
+    plt.grid(True)
+    if i == 0:
+        plt.legend()
+
+plt.xlabel("x")
+plt.suptitle("DeepONet Prediction vs Exact Solution at Final Time")
+plt.tight_layout(rect=[0, 0, 1, 0.97])
+plt.show()
+
+# ==========================================================
+# Plot one representative test case as contour
+# ==========================================================
+case_id = 0
+
+U_exact = Y_test[case_id].reshape(nt, nx)
+U_pred = Y_pred_test[case_id].reshape(nt, nx)
+U_err = np.abs(U_exact - U_pred)
+
+plt.figure(figsize=(16, 4))
+
+plt.subplot(1, 3, 1)
+plt.contourf(X, T, U_exact, 100, cmap="jet")
+plt.colorbar()
+plt.xlabel("x")
+plt.ylabel("t")
+plt.title("Exact Solution")
+
+plt.subplot(1, 3, 2)
+plt.contourf(X, T, U_pred, 100, cmap="jet")
+plt.colorbar()
+plt.xlabel("x")
+plt.ylabel("t")
+plt.title("DeepONet Prediction")
+
+plt.subplot(1, 3, 3)
+plt.contourf(X, T, U_err, 100, cmap="jet")
+plt.colorbar()
+plt.xlabel("x")
+plt.ylabel("t")
+plt.title("Absolute Error")
+
+plt.tight_layout()
+plt.show()
+
+# ==========================================================
+# Plot initial conditions for a few test cases
+# ==========================================================
+plt.figure(figsize=(8, 5))
+for i in range(5):
+    plt.plot(x_sensor, U0_test[i], label=f"Test IC {i+1}")
+plt.xlabel("x")
+plt.ylabel("u0(x)")
+plt.title("Sample Unseen Initial Conditions")
+plt.grid(True)
+plt.legend()
+plt.show()
+
+# ==========================================================
+# Plot training history
+# ==========================================================
+dde.utils.plot_loss_history(losshistory)
+plt.show()
