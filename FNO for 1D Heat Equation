@@ -1,0 +1,405 @@
+# ==========================================================
+# FNO for 1D Heat Equation
+# ----------------------------------------------------------
+# Input : u0(x) on spatial grid
+# Output: u(x,t) on space-time grid
+# Google Colab ready
+# ==========================================================
+
+# Uncomment in Google Colab
+# !pip install torch matplotlib numpy -q
+
+import numpy as np
+import matplotlib.pyplot as plt
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
+
+# ----------------------------------------------------------
+# Reproducibility
+# ----------------------------------------------------------
+np.random.seed(1234)
+torch.manual_seed(1234)
+
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+print("Using device:", device)
+
+# ----------------------------------------------------------
+# Parameters
+# ----------------------------------------------------------
+alpha = 0.2
+L = 1.0
+T_final = 1.0
+
+nx = 64
+nt = 64
+
+n_train = 1000
+n_test = 100
+batch_size = 20
+epochs = 300
+learning_rate = 1e-3
+
+# Fourier modes / width
+modes1 = 12
+modes2 = 12
+width = 32
+
+# ----------------------------------------------------------
+# Grids
+# ----------------------------------------------------------
+x_grid = np.linspace(0, L, nx, dtype=np.float32)
+t_grid = np.linspace(0, T_final, nt, dtype=np.float32)
+X, T = np.meshgrid(x_grid, t_grid)   # shape: (nt, nx)
+
+# ----------------------------------------------------------
+# Initial condition family
+# ----------------------------------------------------------
+def initial_condition(x, coeffs):
+    a1, a2, a3 = coeffs
+    return (
+        a1 * np.sin(np.pi * x)
+        + a2 * np.sin(2 * np.pi * x)
+        + a3 * np.sin(3 * np.pi * x)
+    ).astype(np.float32)
+
+# ----------------------------------------------------------
+# Analytical solution
+# ----------------------------------------------------------
+def exact_solution(X, T, coeffs):
+    a1, a2, a3 = coeffs
+    U = (
+        a1 * np.exp(-alpha * (np.pi**2) * T) * np.sin(np.pi * X)
+        + a2 * np.exp(-alpha * (2*np.pi)**2 * T) * np.sin(2 * np.pi * X)
+        + a3 * np.exp(-alpha * (3*np.pi)**2 * T) * np.sin(3 * np.pi * X)
+    )
+    return U.astype(np.float32)
+
+# ----------------------------------------------------------
+# Dataset generation
+# ----------------------------------------------------------
+def generate_dataset(n_samples):
+    coeffs_all = np.random.uniform(-1.0, 1.0, size=(n_samples, 3)).astype(np.float32)
+
+    inputs = np.zeros((n_samples, nt, nx, 3), dtype=np.float32)
+    outputs = np.zeros((n_samples, nt, nx, 1), dtype=np.float32)
+
+    # normalized coordinates
+    xx = X[..., None]   # (nt, nx, 1)
+    tt = T[..., None]   # (nt, nx, 1)
+
+    for i in range(n_samples):
+        coeffs = coeffs_all[i]
+
+        u0 = initial_condition(x_grid, coeffs)      # (nx,)
+        U = exact_solution(X, T, coeffs)            # (nt, nx)
+
+        # Repeat initial condition along time dimension
+        u0_field = np.tile(u0[None, :], (nt, 1))[..., None]   # (nt, nx, 1)
+
+        # Input channels:
+        #   channel 1: initial condition u0(x)
+        #   channel 2: x coordinate
+        #   channel 3: t coordinate
+        inp = np.concatenate([u0_field, xx, tt], axis=-1)     # (nt, nx, 3)
+
+        inputs[i] = inp
+        outputs[i, ..., 0] = U
+
+    return inputs, outputs, coeffs_all
+
+x_train, y_train, coeff_train = generate_dataset(n_train)
+x_test, y_test, coeff_test = generate_dataset(n_test)
+
+print("x_train:", x_train.shape)
+print("y_train:", y_train.shape)
+
+# ----------------------------------------------------------
+# Dataset / DataLoader
+# ----------------------------------------------------------
+class HeatOperatorDataset(Dataset):
+    def __init__(self, x, y):
+        self.x = torch.tensor(x, dtype=torch.float32)
+        self.y = torch.tensor(y, dtype=torch.float32)
+
+    def __len__(self):
+        return self.x.shape[0]
+
+    def __getitem__(self, idx):
+        return self.x[idx], self.y[idx]
+
+train_loader = DataLoader(HeatOperatorDataset(x_train, y_train), batch_size=batch_size, shuffle=True)
+test_loader = DataLoader(HeatOperatorDataset(x_test, y_test), batch_size=batch_size, shuffle=False)
+
+# ----------------------------------------------------------
+# Spectral Convolution 2D
+# ----------------------------------------------------------
+class SpectralConv2d(nn.Module):
+    def __init__(self, in_channels, out_channels, modes1, modes2):
+        super().__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.modes1 = modes1   # time modes
+        self.modes2 = modes2   # space modes
+
+        scale = 1 / (in_channels * out_channels)
+        self.weights1 = nn.Parameter(
+            scale * torch.randn(in_channels, out_channels, modes1, modes2, dtype=torch.cfloat)
+        )
+
+    def compl_mul2d(self, input, weights):
+        # input:   (batch, in_ch, t, x)
+        # weights: (in_ch, out_ch, t_modes, x_modes)
+        return torch.einsum("bixy,ioxy->boxy", input, weights)
+
+    def forward(self, x):
+        batchsize = x.shape[0]
+
+        # FFT
+        x_ft = torch.fft.rfft2(x, norm="ortho")
+
+        # Output tensor in Fourier domain
+        out_ft = torch.zeros(
+            batchsize,
+            self.out_channels,
+            x.size(-2),
+            x.size(-1)//2 + 1,
+            dtype=torch.cfloat,
+            device=x.device,
+        )
+
+        out_ft[:, :, :self.modes1, :self.modes2] = self.compl_mul2d(
+            x_ft[:, :, :self.modes1, :self.modes2], self.weights1
+        )
+
+        # Inverse FFT
+        x = torch.fft.irfft2(out_ft, s=(x.size(-2), x.size(-1)), norm="ortho")
+        return x
+
+# ----------------------------------------------------------
+# FNO block
+# ----------------------------------------------------------
+class FNO2d(nn.Module):
+    def __init__(self, modes1, modes2, width, in_channels=3, out_channels=1):
+        super().__init__()
+        self.modes1 = modes1
+        self.modes2 = modes2
+        self.width = width
+
+        self.fc0 = nn.Linear(in_channels, width)
+
+        self.conv0 = SpectralConv2d(width, width, modes1, modes2)
+        self.conv1 = SpectralConv2d(width, width, modes1, modes2)
+        self.conv2 = SpectralConv2d(width, width, modes1, modes2)
+        self.conv3 = SpectralConv2d(width, width, modes1, modes2)
+
+        self.w0 = nn.Conv2d(width, width, 1)
+        self.w1 = nn.Conv2d(width, width, 1)
+        self.w2 = nn.Conv2d(width, width, 1)
+        self.w3 = nn.Conv2d(width, width, 1)
+
+        self.fc1 = nn.Linear(width, 128)
+        self.fc2 = nn.Linear(128, out_channels)
+
+    def forward(self, x):
+        # x: (batch, nt, nx, in_channels)
+        x = self.fc0(x)                    # (batch, nt, nx, width)
+        x = x.permute(0, 3, 1, 2)         # (batch, width, nt, nx)
+
+        x1 = self.conv0(x)
+        x2 = self.w0(x)
+        x = F.gelu(x1 + x2)
+
+        x1 = self.conv1(x)
+        x2 = self.w1(x)
+        x = F.gelu(x1 + x2)
+
+        x1 = self.conv2(x)
+        x2 = self.w2(x)
+        x = F.gelu(x1 + x2)
+
+        x1 = self.conv3(x)
+        x2 = self.w3(x)
+        x = x1 + x2
+
+        x = x.permute(0, 2, 3, 1)         # (batch, nt, nx, width)
+        x = F.gelu(self.fc1(x))
+        x = self.fc2(x)                   # (batch, nt, nx, 1)
+
+        return x
+
+# ----------------------------------------------------------
+# Model
+# ----------------------------------------------------------
+model = FNO2d(modes1, modes2, width).to(device)
+optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate)
+scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=100, gamma=0.5)
+
+# ----------------------------------------------------------
+# Loss / metrics
+# ----------------------------------------------------------
+def relative_l2_error(pred, true):
+    return torch.norm(pred - true) / (torch.norm(true) + 1e-12)
+
+train_losses = []
+test_losses = []
+
+# ----------------------------------------------------------
+# Training loop
+# ----------------------------------------------------------
+for ep in range(1, epochs + 1):
+    model.train()
+    train_mse = 0.0
+
+    for xb, yb in train_loader:
+        xb = xb.to(device)
+        yb = yb.to(device)
+
+        optimizer.zero_grad()
+        pred = model(xb)
+        loss = F.mse_loss(pred, yb)
+        loss.backward()
+        optimizer.step()
+
+        train_mse += loss.item()
+
+    train_mse /= len(train_loader)
+
+    model.eval()
+    test_mse = 0.0
+    with torch.no_grad():
+        for xb, yb in test_loader:
+            xb = xb.to(device)
+            yb = yb.to(device)
+            pred = model(xb)
+            loss = F.mse_loss(pred, yb)
+            test_mse += loss.item()
+
+    test_mse /= len(test_loader)
+    scheduler.step()
+
+    train_losses.append(train_mse)
+    test_losses.append(test_mse)
+
+    if ep % 20 == 0 or ep == 1:
+        print(f"Epoch {ep:4d} | Train MSE: {train_mse:.6e} | Test MSE: {test_mse:.6e}")
+
+# ----------------------------------------------------------
+# Evaluate on unseen test cases
+# ----------------------------------------------------------
+model.eval()
+with torch.no_grad():
+    x_test_torch = torch.tensor(x_test, dtype=torch.float32).to(device)
+    y_pred = model(x_test_torch).cpu().numpy()
+
+rel_errors = []
+for i in range(n_test):
+    num = np.linalg.norm(y_pred[i] - y_test[i])
+    den = np.linalg.norm(y_test[i]) + 1e-12
+    rel_errors.append(num / den)
+
+rel_errors = np.array(rel_errors)
+
+print("\nFNO test accuracy on unseen initial conditions")
+for i, err in enumerate(rel_errors[:10]):
+    print(f"Test case {i+1:2d}: Relative L2 error = {err:.6e}")
+
+print("\nAverage Relative L2 error =", np.mean(rel_errors))
+print("Maximum Relative L2 error =", np.max(rel_errors))
+print("Minimum Relative L2 error =", np.min(rel_errors))
+
+# ----------------------------------------------------------
+# Plot a few unseen initial conditions
+# ----------------------------------------------------------
+plt.figure(figsize=(8, 5))
+for i in range(5):
+    plt.plot(x_grid, x_test[i, 0, :, 0], label=f"Test IC {i+1}")
+plt.xlabel("x")
+plt.ylabel("u0(x)")
+plt.title("Sample Unseen Initial Conditions")
+plt.grid(True)
+plt.legend()
+plt.show()
+
+# ----------------------------------------------------------
+# Plot final-time comparison for several test cases
+# ----------------------------------------------------------
+n_plot = 5
+plt.figure(figsize=(12, 2.5 * n_plot))
+
+for i in range(n_plot):
+    U_exact = y_test[i, :, :, 0]
+    U_pred  = y_pred[i, :, :, 0]
+
+    plt.subplot(n_plot, 1, i + 1)
+    plt.plot(x_grid, U_exact[-1, :], label="Exact", linewidth=2)
+    plt.plot(x_grid, U_pred[-1, :], "--", label="FNO", linewidth=2)
+    plt.ylabel(f"Case {i+1}")
+    plt.grid(True)
+    if i == 0:
+        plt.legend()
+
+plt.xlabel("x")
+plt.suptitle("FNO Prediction vs Exact Solution at Final Time")
+plt.tight_layout(rect=[0, 0, 1, 0.97])
+plt.show()
+
+# ----------------------------------------------------------
+# Contour plot for one representative case
+# ----------------------------------------------------------
+case_id = 0
+U_exact = y_test[case_id, :, :, 0]
+U_pred  = y_pred[case_id, :, :, 0]
+U_err   = np.abs(U_exact - U_pred)
+
+plt.figure(figsize=(16, 4))
+
+plt.subplot(1, 3, 1)
+plt.contourf(X, T, U_exact, 100, cmap="jet")
+plt.colorbar()
+plt.xlabel("x")
+plt.ylabel("t")
+plt.title("Exact Solution")
+
+plt.subplot(1, 3, 2)
+plt.contourf(X, T, U_pred, 100, cmap="jet")
+plt.colorbar()
+plt.xlabel("x")
+plt.ylabel("t")
+plt.title("FNO Prediction")
+
+plt.subplot(1, 3, 3)
+plt.contourf(X, T, U_err, 100, cmap="jet")
+plt.colorbar()
+plt.xlabel("x")
+plt.ylabel("t")
+plt.title("Absolute Error")
+
+plt.tight_layout()
+plt.show()
+
+# ----------------------------------------------------------
+# Error bar plot
+# ----------------------------------------------------------
+plt.figure(figsize=(8, 4))
+plt.bar(np.arange(1, n_test + 1), rel_errors)
+plt.xlabel("Test case")
+plt.ylabel("Relative L2 error")
+plt.title("FNO Generalization Error on Unseen Initial Conditions")
+plt.grid(True, axis="y")
+plt.show()
+
+# ----------------------------------------------------------
+# Loss history
+# ----------------------------------------------------------
+plt.figure(figsize=(7, 4))
+plt.plot(train_losses, label="Train MSE")
+plt.plot(test_losses, label="Test MSE")
+plt.yscale("log")
+plt.xlabel("Epoch")
+plt.ylabel("MSE")
+plt.title("Training History")
+plt.grid(True)
+plt.legend()
+plt.show()
